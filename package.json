@@ -1,0 +1,51 @@
+{
+  "name": "denim-lint",
+  "version": "0.1.0",
+  "description": "Find block-count timing assumptions in Solidity and app code that the Base Denim upgrade (200ms blocks) changed",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
+    "test": "vitest run",
+    "test:live": "DENIM_LINT_LIVE=1 vitest run test/live.test.ts",
+    "dev": "tsx src/cli.ts"
+  },
+  "author": "sae3d70",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@solidity-parser/parser": "^0.20.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "bin": {
+    "denim-lint": "dist/cli.js"
+  },
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sae3d70/denim-lint.git"
+  },
+  "keywords": [
+    "base",
+    "denim",
+    "solidity",
+    "static-analysis",
+    "block-number",
+    "flashblocks",
+    "lint"
+  ],
+  "homepage": "https://github.com/sae3d70/denim-lint#readme"
+}
