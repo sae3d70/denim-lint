@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -327,5 +327,61 @@ describe("markdown report format", () => {
     const md = formatMarkdown({ findings: [], filesScanned: ["src/Safe.sol"], parseProblems: [] }, { target: "src/Safe.sol" });
     expect(md).toContain("No findings in 1 file(s).");
     expect(md).not.toContain("## Summary");
+  });
+});
+
+describe("real-world false positive regressions", () => {
+  it("treats delta > 0 as same-block-guard rather than block-duration-check", () => {
+    const res = scanSources([
+      {
+        path: "src/Meter.sol",
+        content: `
+          pragma solidity ^0.8.24;
+          contract Meter {
+            uint64 public prevBlock;
+            function step() external {
+              uint256 blockDiff = block.number - prevBlock;
+              if (blockDiff > 0) {
+                prevBlock = uint64(block.number);
+              }
+            }
+          }
+        `,
+      },
+    ]);
+    expect(res.findings.filter((f) => f.rule === "block-duration-check")).toHaveLength(0);
+    expect(res.findings.filter((f) => f.rule === "block-clock-cast")).toHaveLength(0);
+    expect(res.findings.some((f) => f.rule === "same-block-guard")).toBe(true);
+  });
+
+  it("treats block.number - 1 snapshot lookups as block-height-ordering", () => {
+    const res = scanSources([
+      {
+        path: "src/VotesView.sol",
+        content: `
+          pragma solidity ^0.8.24;
+          interface IV { function getPriorVotes(address u, uint256 blk) external view returns (uint256); }
+          contract VotesView {
+            IV public token;
+            uint256 public snapshotBlock;
+            function check(address u) external returns (uint256) {
+              snapshotBlock = block.number - 1;
+              return token.getPriorVotes(u, block.number - 1);
+            }
+          }
+        `,
+      },
+    ]);
+    expect(res.findings.filter((f) => f.severity === "high" || f.severity === "medium")).toHaveLength(0);
+    expect(res.findings.some((f) => f.rule === "block-height-ordering")).toBe(true);
+  });
+
+  it("skips broken symlinks during directory traversal", () => {
+    const dir = makeTempDir("denim-symlink-");
+    writeFileSync(join(dir, "Ok.sol"), "pragma solidity ^0.8.24; contract Ok {}");
+    symlinkSync(join(dir, "does-not-exist.json"), join(dir, "broken.json"));
+    const files = listFiles([dir]);
+    expect(files).toHaveLength(1);
+    expect(files[0].endsWith("Ok.sol")).toBe(true);
   });
 });

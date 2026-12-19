@@ -572,13 +572,12 @@ function handleBlockNumber(bn: Node, ctx: FileCtx, scope: Symbols) {
     parent = parentExpr(cur, ctx.parents).parent;
   }
   if (cur !== bn) {
-    // cast to clock type: check outer context; comparisons of clocks still durations
+    // Narrow integer cast of block.number is a block-based clock inside clock() functions;
+    // elsewhere (e.g. packing block.number into uint64/uint32 storage) fall through to normal classification.
+    const fn = functionName(bn, ctx.parents);
     const outer = parent;
-    if (outer && outer.type === "BinaryOperation" && CMP.has(outer.operator)) {
-      // fall through to normal classification below using cur as the reference
-    } else {
-      const fn = functionName(bn, ctx.parents);
-      addFinding(ctx, "block-clock-cast", bn, { detail: fn ? "Inside " + fn + "()." : undefined });
+    if (fn && /clock/i.test(fn) && !(outer && outer.type === "BinaryOperation" && CMP.has(outer.operator))) {
+      addFinding(ctx, "block-clock-cast", bn, { detail: "Inside " + fn + "()." });
       return;
     }
   }
@@ -600,10 +599,22 @@ function handleBlockNumber(bn: Node, ctx: FileCtx, scope: Symbols) {
       return;
     }
     if (op === "-") {
-      if (!isLeft) {
-        // X - block.number : remaining blocks
-        handleDeltaUse(parent, other, ctx, scope, [bn]);
-        return;
+      if (isLeft) {
+        const subScope = contractName(parent, ctx.parents) ?? null;
+        const subVal = ctx.consts.eval(other, subScope, new Set(), evalContextFor(ctx, subScope));
+        if (subVal === 1n) {
+          const { parent: gp } = parentExpr(parent, ctx.parents);
+          // block.number - 1 used as a previous-block snapshot/checkpoint height (not compared as a duration)
+          if (gp && (gp.type === "FunctionCall" || (gp.type === "BinaryOperation" && gp.operator === "=") || gp.type === "VariableDeclarationStatement")) {
+            const calleeName = gp.type === "FunctionCall"
+              ? (unwrap(gp.expression).type === "Identifier" ? unwrap(gp.expression).name : unwrap(gp.expression).type === "MemberAccess" ? unwrap(gp.expression).memberName : "")
+              : "";
+            if (calleeName !== "blockhash") {
+              addFinding(ctx, "block-height-ordering", parent, { detail: "Previous-block height (block.number - 1) used for snapshot or checkpoint lookup." });
+              return;
+            }
+          }
+        }
       }
       handleDeltaUse(parent, other, ctx, scope, [bn]);
       return;
@@ -732,6 +743,12 @@ function handleDeltaUse(delta: Node, otherSide: Node, ctx: FileCtx, scope: Symbo
     if (CMP.has(op)) {
       const other = containsSame(parent.left, cur) || unwrap(parent.left) === cur ? parent.right : parent.left;
       const cnt = unwrap(other);
+      const cmpScope = contractName(parent, ctx.parents) ?? null;
+      const cmpVal = ctx.consts.eval(cnt, cmpScope, new Set(), evalContextFor(ctx, cmpScope));
+      if (cmpVal === 0n) {
+        addFinding(ctx, "same-block-guard", parent, { detail: "Checks whether at least one block has elapsed (delta vs 0)." });
+        return;
+      }
       addFinding(ctx, "block-duration-check", parent, {
         countExpr: cnt.type === "NumberLiteral" || cnt.type === "Identifier" || cnt.type === "BinaryOperation" ? cnt : null,
       });
@@ -793,11 +810,20 @@ function classifyStoredDelta(name: string, at: Node, ctx: FileCtx, scope: Symbol
       if (other && containsNode(other, (x) => x.type === "Identifier" && x.name === name)) return;
       if (CMP.has(parent.operator)) {
         const cnt = unwrap(other);
-        addFinding(ctx, "block-duration-check", parent, {
-          countExpr: cnt.type === "NumberLiteral" || cnt.type === "Identifier" ? cnt : null,
-          related: [at, ...origins],
-          detail: name + " holds block.number minus an earlier block.",
-        });
+        const cmpScope = contractName(parent, ctx.parents) ?? null;
+        const cmpVal = ctx.consts.eval(cnt, cmpScope, new Set(), evalContextFor(ctx, cmpScope));
+        if (cmpVal === 0n) {
+          addFinding(ctx, "same-block-guard", parent, {
+            related: [at, ...origins],
+            detail: name + " compared against 0 checks whether a new block has arrived.",
+          });
+        } else {
+          addFinding(ctx, "block-duration-check", parent, {
+            countExpr: cnt.type === "NumberLiteral" || cnt.type === "Identifier" ? cnt : null,
+            related: [at, ...origins],
+            detail: name + " holds block.number minus an earlier block.",
+          });
+        }
         classified = true;
       } else if (parent.operator === "*" || parent.operator === "/") {
         if (storedRateName(name, scope) || isTimeExpr(other)) return;
@@ -833,6 +859,15 @@ function handleAlias(id: Node, ctx: FileCtx, scope: Symbols) {
     if (CMP.has(op)) {
       if (kinds.has("delta")) {
         const cnt = unwrap(other);
+        const cmpScope = contractName(parent, ctx.parents) ?? null;
+        const cmpVal = ctx.consts.eval(cnt, cmpScope, new Set(), evalContextFor(ctx, cmpScope));
+        if (cmpVal === 0n) {
+          addFinding(ctx, "same-block-guard", parent, {
+            related: refsRelated(s.refs),
+            detail: id.name + " compared against 0 checks whether a new block has arrived.",
+          });
+          return;
+        }
         addFinding(ctx, "block-duration-check", parent, {
           countExpr: cnt.type === "NumberLiteral" || cnt.type === "Identifier" ? cnt : null,
           related: refsRelated(s.refs),
@@ -991,13 +1026,18 @@ export function scanSolidity(
   sharedConsts?: ConstResolver,
   sharedSyms?: Symbols,
   crossFile?: CrossFileContext,
+  parsedRoot?: Node,
 ): SolidityScan {
   let root: Node;
-  try {
-    root = parser.parse(source, { loc: true, range: true, tolerant: true, comments: true }) as unknown as Node;
-  } catch (e: any) {
-    const msg = e?.errors?.[0]?.message ?? e?.message ?? String(e);
-    return { findings: [], problem: { file, message: msg } };
+  if (parsedRoot) {
+    root = parsedRoot;
+  } else {
+    try {
+      root = parser.parse(source, { loc: true, range: true, tolerant: true, comments: true }) as unknown as Node;
+    } catch (e: any) {
+      const msg = e?.errors?.[0]?.message ?? e?.message ?? String(e);
+      return { findings: [], problem: { file, message: msg } };
+    }
   }
   const baseSyms = sharedSyms ?? (crossFile?.inheritedSyms ? cloneSymbols(crossFile.inheritedSyms) : emptySyms());
   const ctx: FileCtx = {
@@ -1005,7 +1045,7 @@ export function scanSolidity(
     source,
     consts: sharedConsts ?? new ConstResolver(),
     findings: [],
-    parents: buildParents(root),
+    parents: buildParentsCache(root),
     syms: baseSyms,
     crossFile,
     disabledLines: new Set(),

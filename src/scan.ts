@@ -52,11 +52,12 @@ function isDir(p: string): boolean {
 export function listFiles(paths: string[], opts: ScanOptions = {}): string[] {
   const out: string[] = [];
 
-  const visit = (p: string, skipDirs: Set<string>, foundrySkipAbs: Set<string>) => {
+  const visit = (p: string, skipDirs: Set<string>, foundrySkipAbs: Set<string>, isRoot = true) => {
     let st;
     try {
       st = statSync(p);
     } catch {
+      if (!isRoot) return; // skip broken symlinks inside traversed directories
       throw new Error("Path not found: " + p);
     }
     if (st.isDirectory()) {
@@ -66,7 +67,7 @@ export function listFiles(paths: string[], opts: ScanOptions = {}): string[] {
         const child = join(p, entry);
         if (!opts.includeDependencies && entry === "lib" && isDir(child)) continue;
         if (foundrySkipAbs.has(resolve(child))) continue;
-        visit(child, skipDirs, foundrySkipAbs);
+        visit(child, skipDirs, foundrySkipAbs, false);
       }
       return;
     }
@@ -256,7 +257,7 @@ export function scanSources(files: { path: string; content: string }[], opts: Sc
 
     let root: Node | null = null;
     try {
-      root = parser.parse(item.content, { loc: true, range: true, tolerant: true }) as unknown as Node;
+      root = parser.parse(item.content, { loc: true, range: true, tolerant: true, comments: true }) as unknown as Node;
     } catch {
       root = null;
     }
@@ -328,23 +329,35 @@ export function scanSources(files: { path: string; content: string }[], opts: Sc
     ancestorsByFile.set(p.path, ancMap);
   }
 
-  // Pass 3: Collect per-file symbols in two rounds so base-contract state vars propagate through multi-level inheritance
+  // Pass 3: Collect per-file symbols (round 0 for files referencing block.number, round 1 for derived contracts)
   const fileSyms = new Map<string, Symbols>();
-  for (let round = 0; round < 2; round++) {
-    for (const p of solMap.values()) {
-      if (!p.root) continue;
-      const impSet = transitiveImportsByFile.get(p.path) ?? new Set<string>();
-      const ancMap = ancestorsByFile.get(p.path) ?? new Map<string, string[]>();
-      const allAncestors = [...new Set([...ancMap.values()].flat())];
-      const inherited = round === 0 ? undefined : mergeInheritedSymbols(allAncestors, p.path, impSet, contractsByName, fileSyms);
-      const cf: CrossFileContext = {
-        importedFiles: impSet,
-        ancestorsByContract: ancMap,
-        contracts: contractsByName,
-        inheritedSyms: inherited,
-      };
-      fileSyms.set(p.path, collectFileSymbols(p.root, p.path, p.content, consts, inherited, cf));
-    }
+  for (const p of solMap.values()) {
+    if (!p.root || !p.content.includes("block.number")) continue;
+    const impSet = transitiveImportsByFile.get(p.path) ?? new Set<string>();
+    const ancMap = ancestorsByFile.get(p.path) ?? new Map<string, string[]>();
+    const cf: CrossFileContext = {
+      importedFiles: impSet,
+      ancestorsByContract: ancMap,
+      contracts: contractsByName,
+    };
+    fileSyms.set(p.path, collectFileSymbols(p.root, p.path, p.content, consts, undefined, cf));
+  }
+  // Propagate inherited symbols into contracts whose ancestors have block.number refs
+  for (const p of solMap.values()) {
+    if (!p.root) continue;
+    const impSet = transitiveImportsByFile.get(p.path) ?? new Set<string>();
+    const ancMap = ancestorsByFile.get(p.path) ?? new Map<string, string[]>();
+    const allAncestors = [...new Set([...ancMap.values()].flat())];
+    if (!allAncestors.length) continue;
+    const inherited = mergeInheritedSymbols(allAncestors, p.path, impSet, contractsByName, fileSyms);
+    if (!inherited.vars.size && !inherited.returns.size) continue;
+    const cf: CrossFileContext = {
+      importedFiles: impSet,
+      ancestorsByContract: ancMap,
+      contracts: contractsByName,
+      inheritedSyms: inherited,
+    };
+    fileSyms.set(p.path, collectFileSymbols(p.root, p.path, p.content, consts, inherited, cf));
   }
 
   // Pass 4: Analyze target files (dependencies are never reported unless they were in the input files list)
@@ -352,17 +365,16 @@ export function scanSources(files: { path: string; content: string }[], opts: Sc
     const ext = extname(f.path).toLowerCase();
     if (ext === ".sol") {
       filesScanned.push(f.path);
+      const parsed = solMap.get(f.path);
       const impSet = transitiveImportsByFile.get(f.path) ?? new Set<string>();
       const ancMap = ancestorsByFile.get(f.path) ?? new Map<string, string[]>();
-      const allAncestors = [...new Set([...ancMap.values()].flat())];
-      const inherited = mergeInheritedSymbols(allAncestors, f.path, impSet, contractsByName, fileSyms);
       const crossFile: CrossFileContext = {
         importedFiles: impSet,
         ancestorsByContract: ancMap,
         contracts: contractsByName,
-        inheritedSyms: inherited,
       };
-      const r = scanSolidity(f.content, f.path, consts, undefined, crossFile);
+      const preSyms = fileSyms.get(f.path) ?? emptySyms();
+      const r = scanSolidity(f.content, f.path, consts, preSyms, crossFile, parsed?.root ?? undefined);
       if (r.problem) parseProblems.push(r.problem);
       findings.push(...r.findings);
     } else if (opts.offchain !== false && OFFCHAIN_EXTENSIONS.has(ext)) {
