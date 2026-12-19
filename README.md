@@ -23,8 +23,11 @@ Without `npm link`, run `node dist/cli.js ...` instead of `denim-lint ...`.
 ## Usage
 
 ```bash
-# Scan a Foundry or Hardhat project (lib/, out/, artifacts/ and node_modules/ are skipped)
-denim-lint contracts
+# Scan a Foundry project (reads foundry.toml src/ and remappings automatically)
+denim-lint .
+
+# Or scan a specific folder or file and output a Markdown report
+denim-lint contracts --format markdown
 
 # Scan the verified source of a deployed contract on Base, fetched from Sourcify
 denim-lint address 0xeBf418Fe2512e7E6bd9b87a8F0f294aCDC67e6B4
@@ -119,11 +122,12 @@ test/fixtures/app/watcher.ts
 | `--network <base\|base-sepolia>` | `base` | Network for `address` and `cadence` |
 | `--rpc <url>` | public Base endpoint | RPC URL for `cadence` |
 | `--blocks <n>` | `3000` | Block span sampled by `cadence` |
-| `--format <pretty\|json\|sarif\|github>` | `pretty` | Output format. SARIF works with GitHub code scanning |
+| `--format <pretty\|json\|sarif\|github\|markdown>` | `pretty` | Output format. SARIF works with GitHub code scanning; Markdown outputs a summary table and details |
 | `--min-severity <high\|medium\|low\|info>` | `low` | Hide findings below this severity |
 | `--fail-on <high\|medium\|low\|info\|none>` | `high` | Exit with code 1 when a finding reaches this severity |
 | `--no-offchain` | off | Skip non-Solidity files |
 | `--include-deps` | off | Also scan `lib/` folders |
+| `--all` | off | Scan the whole directory even when `foundry.toml` is present |
 | `--follow-proxy` | off | For `address`, also scan verified proxy implementations |
 | `--verbose` | off | Show impact, fix and related lines |
 
@@ -168,8 +172,9 @@ When a block count is a literal or resolves to a constant (including constants d
 ## How it works
 
 1. Each Solidity file is parsed with `@solidity-parser/parser`. Files that fail to parse are reported as warnings and skipped.
-2. Constants and immutables are collected across all scanned files, so `COOLDOWN_BLOCKS` or `2 * BLOCKS_PER_DAY` can be turned into a block count.
-3. A symbol pass records what each variable holds: a plain block number, a future block number (`block.number + N`), or elapsed blocks (`block.number - start`). Assignments are followed through mappings, index access, casts, and return values of internal functions, iterating until nothing changes.
+2. Imports are resolved across relative paths and `foundry.toml` / `remappings.txt` remappings. When a directory has a `foundry.toml`, `denim-lint` scans its configured `src` folder by default while still reading imported dependencies for constants and inheritance.
+3. Constants, immutables and library constants (`Timing.LOCK_BLOCKS`) are resolved using the import and inheritance graph.
+4. A symbol pass records what each variable holds: a plain block number, a future block number (`block.number + N`), or elapsed blocks (`block.number - start`). Assignments flow across inherited contracts in separate files, mappings, index access, casts and internal function returns.
 4. Every `block.number` and every variable that carries one is classified by its parent expression: comparison, addition, subtraction, division, assignment, call, or storage.
 5. Block deltas divided by elapsed seconds, such as `(block.number - last.blk) / (block.timestamp - last.ts)`, measure the block rate instead of assuming one, so they are not reported as accrual.
 6. Offchain files are scanned for retired Flashblocks subscriptions, endpoints and `"pending"` tags, ignoring comments.
@@ -179,8 +184,7 @@ When a block count is a literal or resolves to a constant (including constants d
 ## Limitations
 
 - This is a static heuristic, not a proof. Review each finding, and treat a clean report as a starting point rather than an audit.
-- Symbol tracking works within one file. A deadline stored in one file and checked in another is only caught when the variable name looks like a deadline.
-- Values passed through external calls, storage structs or assembly are not followed.
+- Cross-file tracking follows imports and contract inheritance. Values passed through external calls, storage structs or assembly are not followed.
 - Contracts that are not verified on Sourcify cannot be scanned by address. Download their source and scan it as a local path.
 - Proxy contracts: use `--follow-proxy` to scan the implementation Sourcify reports.
 

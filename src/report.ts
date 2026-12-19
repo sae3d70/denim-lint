@@ -131,3 +131,72 @@ export function formatGithub(result: ScanResult): string {
     })
     .join("\n");
 }
+
+function escMdCell(s: string): string {
+  return s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+export function formatMarkdown(result: ScanResult, meta: ReportMeta = {}): string {
+  const out: string[] = [];
+  const c = countBySeverity(result.findings);
+  const total = result.findings.length;
+
+  out.push("# denim-lint report");
+  out.push("");
+  if (meta.target) out.push(`- **Target:** \`${meta.target}\``);
+  out.push(`- **Files scanned:** ${result.filesScanned.length}`);
+  out.push(`- **Findings:** ${total} (${c.high} high, ${c.medium} medium, ${c.low} low, ${c.info} info)`);
+  out.push("");
+
+  if (total === 0) {
+    out.push(`No findings in ${result.filesScanned.length} file(s).`);
+  } else {
+    out.push("## Summary");
+    out.push("");
+    out.push("| Severity | Rule | Location | Denim timing | Fix |");
+    out.push("| --- | --- | --- | --- | --- |");
+    for (const f of result.findings) {
+      const rule = RULES[f.rule];
+      const loc = `\`${f.file}:${f.line}\``;
+      const timing = f.timing ? `${f.timing.blocks} blocks: ${f.timing.before} -> ${f.timing.after}` : "-";
+      out.push(`| ${f.severity} | \`${f.rule}\` | ${escMdCell(loc)} | ${escMdCell(timing)} | ${escMdCell(rule.fix)} |`);
+    }
+
+    out.push("");
+    out.push("## Details");
+    out.push("");
+    for (const f of result.findings) {
+      const rule = RULES[f.rule];
+      const scope = [f.contract, f.function].filter(Boolean).join(".");
+      out.push(`### [${f.severity.toUpperCase()}] \`${f.rule}\` — \`${f.file}:${f.line}\`${scope ? ` (${scope})` : ""}`);
+      out.push("");
+      out.push(`\`\`\`solidity`);
+      out.push(f.snippet);
+      out.push(`\`\`\``);
+      out.push("");
+      if (f.timing) {
+        out.push(`- **Denim timing:** ${f.timing.blocks} blocks = ${f.timing.before} before Denim, ${f.timing.after} after`);
+      }
+      if (f.detail) out.push(`- **Note:** ${f.detail}`);
+      out.push(`- **Impact:** ${rule.effect}`);
+      out.push(`- **Fix:** ${rule.fix}`);
+      if (f.related?.length) {
+        for (const r of f.related) {
+          out.push(`- **Related:** \`${r.file}:${r.line}\` — \`${r.snippet}\``);
+        }
+      }
+      out.push("");
+    }
+  }
+
+  if (result.parseProblems.length) {
+    out.push("## Parse warnings");
+    out.push("");
+    for (const p of result.parseProblems) {
+      out.push(`- \`${p.file}\`: ${p.message}`);
+    }
+    out.push("");
+  }
+
+  return out.join("\n").trimEnd();
+}

@@ -3,5 +3,8 @@ export { scanSolidity } from "./solidity.js";
 export { scanOffchain } from "./offchain.js";
 export { fetchVerifiedSources, CHAINS } from "./sourcify.js";
 export { measureCadence, summarizeCadence } from "./cadence.js";
+export { loadFoundryConfig, findFoundryConfig, parseFoundryToml, parseRemappingsTxt } from "./foundry.js";
+export { formatPretty, formatJson, formatSarif, formatGithub, formatMarkdown } from "./report.js";
 export { RULES } from "./model.js";
 export type { Finding, ScanResult, Severity, RuleId } from "./model.js";
+export type { FoundryConfig, Remapping } from "./foundry.js";

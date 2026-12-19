@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { measureCadence } from "./cadence.js";
 import { RULES, SEVERITY_ORDER, Severity } from "./model.js";
-import { formatGithub, formatJson, formatPretty, formatSarif } from "./report.js";
+import { formatGithub, formatJson, formatMarkdown, formatPretty, formatSarif } from "./report.js";
 import { filterSeverity, scanPaths, scanSources } from "./scan.js";
 import { BaseNetwork, CHAINS, fetchVerifiedSources } from "./sourcify.js";
 
@@ -30,11 +30,12 @@ Options:
   --network <base|base-sepolia>         Network for address and cadence (default: base)
   --rpc <url>                           RPC URL for cadence (default: public Base endpoint)
   --blocks <n>                          Block span sampled by cadence (default: 3000)
-  --format <pretty|json|sarif|github>   Output format (default: pretty)
+  --format <pretty|json|sarif|github|markdown>  Output format (default: pretty)
   --min-severity <high|medium|low|info> Hide findings below this severity (default: low)
   --fail-on <high|medium|low|info|none> Exit with code 1 if a finding reaches this severity (default: high)
   --no-offchain                         Skip TypeScript, JavaScript and config files (Flashblocks leftovers)
   --include-deps                        Also scan lib/ folders
+  --all                                 Scan the whole directory even when foundry.toml is present
   --follow-proxy                        For address: also scan verified implementations of a proxy
   --verbose                             Show impact, suggested fix and related lines
   --no-color                            Disable colors
@@ -132,11 +133,12 @@ export async function main(argv: string[]): Promise<number> {
     }
 
     const format = String(flags.get("--format") ?? "pretty");
-    if (!["pretty", "json", "sarif", "github"].includes(format)) throw new Error("--format must be pretty, json, sarif or github");
+    if (!["pretty", "json", "sarif", "github", "markdown"].includes(format)) throw new Error("--format must be pretty, json, sarif, github or markdown");
     const minSeverity = severityFlag(flags, "--min-severity", "low") as Severity;
     const failOn = severityFlag(flags, "--fail-on", "high");
     const offchain = !flags.get("--no-offchain");
     const includeDependencies = !!flags.get("--include-deps");
+    const foundryAuto = !flags.get("--all");
 
     let result;
     let target: string;
@@ -165,12 +167,13 @@ export async function main(argv: string[]): Promise<number> {
     } else {
       const paths = args._.length ? args._ : ["."];
       target = paths.join(" ");
-      result = scanPaths(paths, { offchain, includeDependencies });
+      result = scanPaths(paths, { offchain, includeDependencies, foundryAuto });
     }
 
     const shown = { ...result, findings: filterSeverity(result.findings, minSeverity) };
     if (format === "json") console.log(formatJson(shown, { target, extra }));
     else if (format === "sarif") console.log(formatSarif(shown, VERSION));
+    else if (format === "markdown") console.log(formatMarkdown(shown, { target, extra }));
     else if (format === "github") {
       const g = formatGithub(shown);
       if (g) console.log(g);
