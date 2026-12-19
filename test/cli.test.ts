@@ -54,6 +54,14 @@ describe("cli", () => {
     expect(r.out).toMatch(/^::error file=test\/fixtures\//m);
   });
 
+  it("writes a Markdown audit report", () => {
+    const r = run(["test/fixtures", "--format", "markdown", "--fail-on", "none"]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("# denim-lint report");
+    expect(r.out).toContain("| Severity | Rule | Location | Denim timing | Fix |");
+    expect(r.out).toContain("block-duration-check");
+  });
+
   it("rejects bad flags with exit code 2", () => {
     const r = run(["test/fixtures", "--format", "xml"]);
     expect(r.code).toBe(2);
