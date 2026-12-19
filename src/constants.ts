@@ -5,6 +5,13 @@ export interface ConstDef {
   expr: Node | null;
   scope: string | null; // contract name, or null for file-level
   immutable: boolean;
+  file?: string;
+}
+
+export interface EvalContext {
+  file?: string;
+  ancestors?: string[];
+  importedFiles?: Set<string>;
 }
 
 const UNITS: Record<string, bigint> = {
@@ -59,35 +66,87 @@ export class ConstResolver {
     this.defs.set(def.name, list);
   }
 
-  lookup(name: string, scope: string | null): ConstDef | null {
+  lookup(name: string, scope: string | null, ctx?: EvalContext): ConstDef | null {
     const list = this.defs.get(name);
     if (!list) return null;
-    const inScope = list.filter((d) => d.scope === scope);
-    if (inScope.length === 1) return inScope[0];
+
+    // 1. Exact contract + file match
+    if (scope && ctx?.file) {
+      const exact = list.filter((d) => d.scope === scope && d.file === ctx.file);
+      if (exact.length === 1) return exact[0];
+    }
+
+    // 2. Contract scope match
+    if (scope) {
+      const inScope = list.filter((d) => d.scope === scope);
+      if (inScope.length === 1) return inScope[0];
+      if (inScope.length > 1 && ctx?.importedFiles) {
+        const imp = inScope.filter((d) => d.file && ctx.importedFiles!.has(d.file));
+        if (imp.length === 1) return imp[0];
+      }
+    }
+
+    // 3. Inherited base contracts in order
+    if (ctx?.ancestors?.length) {
+      for (const base of ctx.ancestors) {
+        const inBase = list.filter((d) => d.scope === base);
+        if (inBase.length === 1) return inBase[0];
+        if (inBase.length > 1 && ctx.importedFiles) {
+          const imp = inBase.filter((d) => d.file && (d.file === ctx.file || ctx.importedFiles!.has(d.file)));
+          if (imp.length === 1) return imp[0];
+        }
+      }
+    }
+
+    // 4. File-level constant in the current file
+    if (ctx?.file) {
+      const sameFile = list.filter((d) => d.scope === null && d.file === ctx.file);
+      if (sameFile.length === 1) return sameFile[0];
+    }
+
+    // 5. File-level constant in transitively imported files
+    if (ctx?.importedFiles?.size) {
+      const impFileLevel = list.filter((d) => d.scope === null && d.file && ctx.importedFiles!.has(d.file));
+      if (impFileLevel.length === 1) return impFileLevel[0];
+      const impAny = list.filter((d) => d.file && ctx.importedFiles!.has(d.file));
+      if (impAny.length === 1) return impAny[0];
+    }
+
+    // 6. Fallback global lookup
     const fileLevel = list.filter((d) => d.scope === null);
     if (fileLevel.length === 1) return fileLevel[0];
     if (list.length === 1) return list[0];
     return null;
   }
 
-  eval(node: Node | null | undefined, scope: string | null, seen = new Set<string>()): bigint | null {
+  eval(node: Node | null | undefined, scope: string | null, seen = new Set<string>(), ctx?: EvalContext): bigint | null {
     if (!node) return null;
     const n = unwrap(node);
     if (n.type === "NumberLiteral") return parseNumberLiteral(n);
     if (n.type === "Identifier") {
-      const d = this.lookup(n.name, scope);
-      if (!d || !d.expr || seen.has(n.name)) return null;
+      const d = this.lookup(n.name, scope, ctx);
+      const key = (d?.file ?? "") + ":" + (d?.scope ?? "") + ":" + n.name;
+      if (!d || !d.expr || seen.has(key)) return null;
       const next = new Set(seen);
-      next.add(n.name);
-      return this.eval(d.expr, d.scope, next);
+      next.add(key);
+      return this.eval(d.expr, d.scope, next, d.file ? { ...ctx, file: d.file } : ctx);
+    }
+    if (n.type === "MemberAccess" && n.expression?.type === "Identifier") {
+      const targetScope = n.expression.name;
+      const d = this.lookup(n.memberName, targetScope, ctx);
+      const key = (d?.file ?? "") + ":" + targetScope + ":" + n.memberName;
+      if (!d || !d.expr || seen.has(key)) return null;
+      const next = new Set(seen);
+      next.add(key);
+      return this.eval(d.expr, d.scope, next, d.file ? { ...ctx, file: d.file } : ctx);
     }
     if (n.type === "UnaryOperation" && n.operator === "-") {
-      const v = this.eval(n.subExpression, scope, seen);
+      const v = this.eval(n.subExpression, scope, seen, ctx);
       return v === null ? null : -v;
     }
     if (n.type === "BinaryOperation") {
-      const a = this.eval(n.left, scope, seen);
-      const b = this.eval(n.right, scope, seen);
+      const a = this.eval(n.left, scope, seen, ctx);
+      const b = this.eval(n.right, scope, seen, ctx);
       if (a === null || b === null) return null;
       try {
         switch (n.operator) {
@@ -107,7 +166,7 @@ export class ConstResolver {
     }
     if (n.type === "FunctionCall" && n.expression?.type === "Identifier" && n.arguments?.length === 1) {
       // uint256(CONSTANT) style casts
-      if (/^u?int\d*$/.test(n.expression.name)) return this.eval(n.arguments[0], scope, seen);
+      if (/^u?int\d*$/.test(n.expression.name)) return this.eval(n.arguments[0], scope, seen, ctx);
     }
     return null;
   }

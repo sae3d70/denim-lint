@@ -14,7 +14,7 @@ import {
   unwrap,
   walk,
 } from "./ast.js";
-import { ConstDef, ConstResolver, POST_DENIM_BLOCK_SECONDS, PRE_DENIM_BLOCK_SECONDS, formatDuration } from "./constants.js";
+import { ConstDef, ConstResolver, EvalContext, POST_DENIM_BLOCK_SECONDS, PRE_DENIM_BLOCK_SECONDS, formatDuration } from "./constants.js";
 import { Finding, ParseProblem, RULES, RuleId, Timing } from "./model.js";
 
 const CMP = new Set(["<", ">", "<=", ">=", "==", "!="]);
@@ -37,6 +37,31 @@ interface ValueRef {
   /** where the value was stored, for related locations */
   storedAt?: Node;
   storedName?: string;
+  storedFile?: string;
+  storedSource?: string;
+}
+
+interface RelatedRef {
+  node: Node;
+  file?: string;
+  source?: string;
+}
+
+export interface ContractMeta {
+  name: string;
+  file: string;
+  kind: string;
+  bases: string[];
+  hasClockOverride: boolean;
+  clockUsesTimestamp: boolean;
+  stateVarNames: Set<string>;
+}
+
+export interface CrossFileContext {
+  importedFiles: Set<string>;
+  ancestorsByContract: Map<string, string[]>;
+  contracts: Map<string, ContractMeta[]>;
+  inheritedSyms?: Symbols;
 }
 
 interface Sym {
@@ -61,11 +86,50 @@ interface FileCtx {
   findings: Finding[];
   parents: Map<Node, Node>;
   syms: Symbols;
+  crossFile?: CrossFileContext;
   /** suppressions */
   disabledLines: Set<number>;
   disabledRulesByLine: Map<number, Set<string>>;
   fileDisabled: boolean;
   /** assembly ranges to skip duplicate handling */
+}
+
+function evalContextFor(ctx: FileCtx, scope: string | null): EvalContext | undefined {
+  if (!ctx.crossFile) return { file: ctx.file };
+  return {
+    file: ctx.file,
+    ancestors: scope ? ctx.crossFile.ancestorsByContract.get(scope) : undefined,
+    importedFiles: ctx.crossFile.importedFiles,
+  };
+}
+
+function refRelated(r: ValueRef | undefined): RelatedRef | null {
+  if (!r?.storedAt) return null;
+  return { node: r.storedAt, file: r.storedFile, source: r.storedSource };
+}
+
+function refsRelated(refs: ValueRef[]): RelatedRef[] {
+  return refs.map(refRelated).filter((x): x is RelatedRef => x !== null);
+}
+
+export function cloneSymbols(src: Symbols): Symbols {
+  const vars = new Map<string, Sym>();
+  for (const [k, v] of src.vars) vars.set(k, { refs: [...v.refs], assigned: v.assigned });
+  const returns = new Map<string, ValueRef[]>();
+  for (const [k, v] of src.returns) returns.set(k, [...v]);
+  const members = new Map<string, Map<string, ValueRef[]>>();
+  for (const [k, m] of src.members) {
+    const copy = new Map<string, ValueRef[]>();
+    for (const [mk, mv] of m) copy.set(mk, [...mv]);
+    members.set(k, copy);
+  }
+  return {
+    vars,
+    returns,
+    members,
+    futureNames: new Set(src.futureNames),
+    rateNames: new Set(src.rateNames ?? []),
+  };
 }
 
 function emptySyms(): Symbols {
@@ -129,13 +193,13 @@ function addFinding(
   ctx: FileCtx,
   rule: RuleId,
   node: Node,
-  opts: { detail?: string; countExpr?: Node | null; scope?: string | null; related?: Node[]; snippetNode?: Node } = {},
+  opts: { detail?: string; countExpr?: Node | null; scope?: string | null; related?: (Node | RelatedRef)[]; snippetNode?: Node } = {},
 ) {
   const line = lineOf(node);
   if (ctx.fileDisabled || ctx.disabledLines.has(line)) return;
   if (ctx.disabledRulesByLine.get(line)?.has(rule)) return;
   const scope = opts.scope !== undefined ? opts.scope : contractName(node, ctx.parents) ?? null;
-  const count = opts.countExpr ? ctx.consts.eval(opts.countExpr, scope) : null;
+  const count = opts.countExpr ? ctx.consts.eval(opts.countExpr, scope, new Set(), evalContextFor(ctx, scope)) : null;
   const f: Finding = {
     rule,
     severity: RULES[rule].severity,
@@ -150,8 +214,13 @@ function addFinding(
   };
   if (opts.related?.length) {
     f.related = opts.related
-      .filter((r) => r !== node)
-      .map((r) => ({ file: ctx.file, line: lineOf(r), snippet: snippet(ctx.source, r) }));
+      .map((r) => ("node" in r ? r : { node: r }))
+      .filter((r) => r.node !== node || (r.file && r.file !== ctx.file))
+      .map((r) => ({
+        file: r.file ?? ctx.file,
+        line: lineOf(r.node),
+        snippet: snippet(r.source ?? ctx.source, r.node),
+      }));
   }
   // de-duplicate identical findings on the same spot
   if (ctx.findings.some((x) => x.rule === f.rule && x.line === f.line && x.column === f.column && x.file === f.file)) return;
@@ -259,11 +328,17 @@ function assignTargetName(lhs: Node): string | null {
   return null;
 }
 
-function recordAssign(scope: Symbols, name: string, refs: ValueRef[], at: Node, future: boolean) {
+function recordAssign(scope: Symbols, name: string, refs: ValueRef[], at: Node, future: boolean, ctx?: FileCtx) {
   const s = scope.vars.get(name) ?? { refs: [], assigned: false };
   s.assigned = true;
   for (const r of refs) {
-    s.refs.push({ ...r, storedAt: at, storedName: name });
+    s.refs.push({
+      ...r,
+      storedAt: at,
+      storedName: name,
+      storedFile: r.storedFile ?? ctx?.file,
+      storedSource: r.storedSource ?? ctx?.source,
+    });
   }
   scope.vars.set(name, s);
   if (future) scope.futureNames.add(name);
@@ -286,7 +361,7 @@ function collectSymbols(root: Node, ctx: FileCtx, scope: Symbols) {
       const refs = evalRefs(s.expr, ctx, scope);
       if (refs.length) {
         const cur = scope.vars.get(s.name);
-        if (!cur || !cur.refs.length) recordAssign(scope, s.name, refs, s.at, refs.some((r) => r.kind === "future"));
+        if (!cur || !cur.refs.length) recordAssign(scope, s.name, refs, s.at, refs.some((r) => r.kind === "future"), ctx);
       }
     }
     walk(root, (n) => {
@@ -296,7 +371,7 @@ function collectSymbols(root: Node, ctx: FileCtx, scope: Symbols) {
           const refs = evalRefs(n.initialValue, ctx, scope);
           if (refs.some((r) => r.kind === "delta") && normalizedByTime(n.initialValue, ctx)) scope.rateNames?.add(names[0]);
           if (refs.length && !(scope.vars.get(names[0])?.refs.length)) {
-            recordAssign(scope, names[0], refs, n, refs.some((r) => r.kind === "future"));
+            recordAssign(scope, names[0], refs, n, refs.some((r) => r.kind === "future"), ctx);
           }
         } else if (unwrap(n.initialValue).type === "FunctionCall") {
           // (uint a, uint b) = f(); ignore
@@ -323,7 +398,7 @@ function collectSymbols(root: Node, ctx: FileCtx, scope: Symbols) {
           const key = refs.map((r) => r.kind).join(",");
           const have = cur?.refs.map((r) => r.kind).join(",") ?? "";
           if (!cur || !cur.refs.length || (key.includes("future") && !have.includes("future"))) {
-            recordAssign(scope, name, refs, n, refs.some((r) => r.kind === "future") || n.operator === "+=");
+            recordAssign(scope, name, refs, n, refs.some((r) => r.kind === "future") || n.operator === "+=", ctx);
           }
         } else if (n.operator === "=") {
           const cur = scope.vars.get(name) ?? { refs: [], assigned: false };
@@ -407,7 +482,7 @@ function classifyNumberComparison(bn: ValueRef, other: Node, op: string, cmp: No
       const fut = s.refs.find((r) => r.kind === "future");
       addFinding(ctx, "block-deadline-check", cmp, {
         countExpr: fut?.countExpr ?? null,
-        related: [fut?.storedAt, ...bn.origins].filter(Boolean) as Node[],
+        related: [refRelated(fut), ...bn.origins].filter(Boolean) as (Node | RelatedRef)[],
         detail: o.name + " was written as a future block number.",
       });
       return;
@@ -417,7 +492,7 @@ function classifyNumberComparison(bn: ValueRef, other: Node, op: string, cmp: No
   if (otherRefs.length) {
     if (otherRefs.some((r) => r.kind === "future")) {
       const fut = otherRefs.find((r) => r.kind === "future")!;
-      addFinding(ctx, "block-deadline-check", cmp, { countExpr: fut.countExpr ?? null, related: fut.origins });
+      addFinding(ctx, "block-deadline-check", cmp, { countExpr: fut.countExpr ?? null, related: [refRelated(fut), ...(!fut.storedFile || fut.storedFile === ctx.file ? fut.origins : [])].filter(Boolean) as (Node | RelatedRef)[] });
       return;
     }
     if (otherRefs.some((r) => r.kind === "delta")) {
@@ -760,7 +835,7 @@ function handleAlias(id: Node, ctx: FileCtx, scope: Symbols) {
         const cnt = unwrap(other);
         addFinding(ctx, "block-duration-check", parent, {
           countExpr: cnt.type === "NumberLiteral" || cnt.type === "Identifier" ? cnt : null,
-          related: s.refs.map((r) => r.storedAt).filter(Boolean) as Node[],
+          related: refsRelated(s.refs),
           detail: id.name + " holds elapsed blocks.",
         });
         return;
@@ -769,7 +844,7 @@ function handleAlias(id: Node, ctx: FileCtx, scope: Symbols) {
         // deadline alias compared to something
         if (containsNode(other, isBlockNumber) || evalRefs(other, ctx, scope).length) return; // handled from the block.number side
         const fut = s.refs.find((r) => r.kind === "future");
-        addFinding(ctx, "block-deadline-check", parent, { countExpr: fut?.countExpr ?? null, related: [fut?.storedAt].filter(Boolean) as Node[] });
+        addFinding(ctx, "block-deadline-check", parent, { countExpr: fut?.countExpr ?? null, related: [refRelated(fut)].filter(Boolean) as RelatedRef[] });
         return;
       }
       if (kinds.has("number")) {
@@ -784,7 +859,7 @@ function handleAlias(id: Node, ctx: FileCtx, scope: Symbols) {
         if (o.type === "BinaryOperation" && o.operator === "+" && ORDER_CMP.has(op)) {
           addFinding(ctx, "block-duration-check", parent, {
             countExpr: o.right,
-            related: s.refs.map((r) => r.storedAt).filter(Boolean) as Node[],
+            related: refsRelated(s.refs),
             detail: id.name + " holds a stored block number.",
           });
           return;
@@ -833,17 +908,27 @@ function handleAlias(id: Node, ctx: FileCtx, scope: Symbols) {
 
 function checkGovernance(c: Node, ctx: FileCtx) {
   if (c.type !== "ContractDefinition" || c.kind === "interface" || c.kind === "library") return;
-  const bases: string[] = (c.baseContracts ?? []).map((b: Node) => b.baseName?.namePath ?? "");
-  const govBases = bases.filter((b) => GOV_BASE.test(b));
+  const directBases: string[] = (c.baseContracts ?? []).map((b: Node) => b.baseName?.namePath ?? "");
+  const ancestors = ctx.crossFile?.ancestorsByContract.get(c.name) ?? directBases;
+  const allBases = [...new Set([...directBases, ...ancestors])];
+  const govBases = allBases.filter((b) => GOV_BASE.test(b));
   if (!govBases.length) return;
-  let clockFn: Node | null = null;
+
   for (const sub of c.subNodes ?? []) {
-    if (sub.type === "FunctionDefinition" && sub.name === "clock") clockFn = sub;
+    if (sub.type === "FunctionDefinition" && sub.name === "clock") {
+      // if clock returns timestamp, fine; if it returns block.number, the cast rule reports it
+      return;
+    }
   }
-  if (clockFn) {
-    // if clock returns timestamp, fine; if it returns block.number, the cast rule reports it
-    return;
+
+  // If an inherited base contract overrides clock() using block.timestamp, this contract is safe.
+  if (ctx.crossFile) {
+    for (const base of ancestors) {
+      const metas = ctx.crossFile.contracts.get(base) ?? [];
+      if (metas.some((m) => m.hasClockOverride && m.clockUsesTimestamp)) return;
+    }
   }
+
   addFinding(ctx, "governor-block-clock", c, {
     detail: c.name + " inherits " + govBases.join(", ") + " and does not override clock().",
     snippetNode: c,
@@ -885,10 +970,11 @@ function checkIncrementedDeadlines(root: Node, ctx: FileCtx) {
     const added = evalRefs(n.right, ctx, ctx.syms);
     if (added.length) return;
     const rhs = unwrap(n.right);
-    if (!(rhs.type === "NumberLiteral" || ctx.consts.eval(rhs, contractName(n, ctx.parents) ?? null) !== null || looksLikePeriod(rhs))) return;
+    const incScope = contractName(n, ctx.parents) ?? null;
+    if (!(rhs.type === "NumberLiteral" || ctx.consts.eval(rhs, incScope, new Set(), evalContextFor(ctx, incScope)) !== null || looksLikePeriod(rhs))) return;
     addFinding(ctx, "block-deadline-set", n, {
       countExpr: n.right,
-      related: sym.refs.map((r) => r.storedAt).filter(Boolean) as Node[],
+      related: refsRelated(sym.refs),
       detail: name + " holds a stored block number and is moved forward by a block count.",
     });
   });
@@ -899,7 +985,13 @@ export interface SolidityScan {
   problem?: ParseProblem;
 }
 
-export function scanSolidity(source: string, file: string, sharedConsts?: ConstResolver, sharedSyms?: Symbols): SolidityScan {
+export function scanSolidity(
+  source: string,
+  file: string,
+  sharedConsts?: ConstResolver,
+  sharedSyms?: Symbols,
+  crossFile?: CrossFileContext,
+): SolidityScan {
   let root: Node;
   try {
     root = parser.parse(source, { loc: true, range: true, tolerant: true, comments: true }) as unknown as Node;
@@ -907,19 +999,21 @@ export function scanSolidity(source: string, file: string, sharedConsts?: ConstR
     const msg = e?.errors?.[0]?.message ?? e?.message ?? String(e);
     return { findings: [], problem: { file, message: msg } };
   }
+  const baseSyms = sharedSyms ?? (crossFile?.inheritedSyms ? cloneSymbols(crossFile.inheritedSyms) : emptySyms());
   const ctx: FileCtx = {
     file,
     source,
     consts: sharedConsts ?? new ConstResolver(),
     findings: [],
     parents: buildParents(root),
-    syms: sharedSyms ?? emptySyms(),
+    syms: baseSyms,
+    crossFile,
     disabledLines: new Set(),
     disabledRulesByLine: new Map(),
     fileDisabled: false,
   };
   collectSuppressions(root, source, ctx);
-  if (!sharedConsts) collectConstants(root, ctx.consts);
+  if (!sharedConsts) collectConstants(root, ctx.consts, file);
   if (!sharedSyms) collectSymbols(root, ctx, ctx.syms);
 
   const reportedDeltaOrigins = new Set<Node>();
@@ -943,21 +1037,80 @@ export function scanSolidity(source: string, file: string, sharedConsts?: ConstR
   return { findings: ctx.findings };
 }
 
-export function collectConstants(root: Node, consts: ConstResolver) {
+export function collectConstants(root: Node, consts: ConstResolver, file?: string) {
   walk(root, (n) => {
     if (n.type === "FileLevelConstant") {
-      consts.add({ name: n.name, expr: n.initialValue ?? null, scope: null, immutable: false });
+      consts.add({ name: n.name, expr: n.initialValue ?? null, scope: null, immutable: false, file });
     }
     if (n.type === "StateVariableDeclaration") {
       const scope = contractName(n, buildParentsCache(root)) ?? null;
       for (const v of n.variables ?? []) {
         if (!v?.name) continue;
         if (v.isDeclaredConst || v.isImmutable) {
-          consts.add({ name: v.name, expr: n.initialValue ?? null, scope, immutable: !!v.isImmutable });
+          consts.add({ name: v.name, expr: n.initialValue ?? null, scope, immutable: !!v.isImmutable, file });
         }
       }
     }
   });
+}
+
+export function collectContractMeta(root: Node, file: string): ContractMeta[] {
+  const out: ContractMeta[] = [];
+  walk(root, (n) => {
+    if (n.type !== "ContractDefinition") return;
+    const bases: string[] = (n.baseContracts ?? []).map((b: Node) => b.baseName?.namePath ?? "").filter(Boolean);
+    let hasClockOverride = false;
+    let clockUsesTimestamp = false;
+    const stateVarNames = new Set<string>();
+    for (const sub of n.subNodes ?? []) {
+      if (sub.type === "StateVariableDeclaration") {
+        for (const v of sub.variables ?? []) {
+          if (v?.name) stateVarNames.add(v.name);
+        }
+      }
+      if (sub.type === "FunctionDefinition" && sub.name === "clock" && sub.body) {
+        hasClockOverride = true;
+        if (containsNode(sub.body, isBlockTimestamp) && !containsNode(sub.body, isBlockNumber)) {
+          clockUsesTimestamp = true;
+        }
+      }
+    }
+    out.push({
+      name: n.name,
+      file,
+      kind: n.kind ?? "contract",
+      bases,
+      hasClockOverride,
+      clockUsesTimestamp,
+      stateVarNames,
+    });
+  });
+  return out;
+}
+
+export function collectFileSymbols(
+  root: Node,
+  file: string,
+  source: string,
+  consts: ConstResolver,
+  seedSyms?: Symbols,
+  crossFile?: CrossFileContext,
+): Symbols {
+  const syms = seedSyms ? cloneSymbols(seedSyms) : emptySyms();
+  const ctx: FileCtx = {
+    file,
+    source,
+    consts,
+    findings: [],
+    parents: buildParentsCache(root),
+    syms,
+    crossFile,
+    disabledLines: new Set(),
+    disabledRulesByLine: new Map(),
+    fileDisabled: false,
+  };
+  collectSymbols(root, ctx, syms);
+  return syms;
 }
 
 const parentCache = new WeakMap<Node, Map<Node, Node>>();
